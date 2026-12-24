@@ -126,6 +126,21 @@ def test_an_enormous_file_is_refused_unread(tmp_path, monkeypatch):
         signing.read_final(tmp_path, KEY, 990.0, 1010.0)
 
 
+def test_a_link_where_the_result_should_be_is_not_followed(tmp_path):
+    # The agent's container writes this directory, and a link there would
+    # be resolved on the host: to another episode's signed result, say.
+    # (The links and pipes that hang a reader are in test_trialfiles.)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real = write(elsewhere, signed())
+    assert signing.read_final(elsewhere, KEY, 990.0, 1010.0)["reward"] == 0.5
+    verifier = tmp_path / "verifier"
+    verifier.mkdir()
+    (verifier / signing.FINAL_FILE).symlink_to(real / signing.FINAL_FILE)
+    with pytest.raises(signing.UntrustedResult):
+        signing.read_final(verifier, KEY, 990.0, 1010.0)
+
+
 def test_a_missing_result_is_refused(tmp_path):
     with pytest.raises(signing.UntrustedResult, match="no judge_final.json"):
         signing.read_final(tmp_path, KEY, 0.0, 1.0)

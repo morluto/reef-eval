@@ -30,13 +30,15 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+from reef_eval.trialfiles import UnreadableFile, read_regular_file
+
 KEY_VARIABLE = "REEF_EVAL_JUDGE_KEY"
 """The environment variable a task's docker-compose.yaml passes to its judge
 as ``JUDGE_SIGNING_KEY``. A task whose compose file names it is a task
 whose results are signed."""
 
 FINAL_FILE = "judge_final.json"
-"""The judge's reply, saved verbatim by the verifier in its log directory."""
+"""The judge's reply, saved whole by the verifier in its log directory."""
 
 MAX_FINAL_BYTES = 64 * 1024 * 1024
 """More than any real result needs. The file is the agent's container's to
@@ -124,11 +126,12 @@ def read_final(
     assumed: whatever it holds, the outcome is a result or this one
     exception.
     """
-    path = verifier_dir / FINAL_FILE
     try:
-        if path.stat().st_size > MAX_FINAL_BYTES:
-            raise UntrustedResult(f"{FINAL_FILE} is too large to be a result")
-        result = json.loads(path.read_text())
+        result = json.loads(
+            read_regular_file(verifier_dir / FINAL_FILE, limit=MAX_FINAL_BYTES)
+        )
+    except UnreadableFile as error:
+        raise UntrustedResult(str(error)) from error
     except OSError as error:
         raise UntrustedResult(f"no {FINAL_FILE} from the verifier") from error
     except (ValueError, RecursionError) as error:
