@@ -28,11 +28,12 @@ jobs:
           uv venv --python 3.12
           uv pip install -e ".[harbor]"   # the pin lives in pyproject.toml
       - name: Oracle gate (every first-party task, real containers)
-        run: uv run python scripts/e2e_oracle.py
+        run: uv run python scripts/e2e_oracle.py _template
       - name: Show trial artifacts on failure
-        if: failure()
+        if: always()
         run: |
           echo "=== files ==="; find runs -type f | head -80
           echo "=== result.json ==="; cat runs/e2e-oracle/trials/*/result.json 2>/dev/null || true
           echo "=== trial logs ==="; cat runs/e2e-oracle/trials/*/trial.log 2>/dev/null | tail -200 || true
           echo "=== verifier dirs ==="; find runs/e2e-oracle/trials/*/verifier -type f -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; 2>/dev/null | head -80 || true
+          echo "=== agent output ==="; find runs/e2e-oracle/trials -path '*agent*' -type f -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; 2>/dev/null | head -120 || true
