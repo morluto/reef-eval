@@ -31,9 +31,10 @@ Agent port (``PORT``, default 8082), the URL handed to the agent as
   agent cannot trigger or observe hidden evaluation.
 - ``GET /health``: liveness.
 
-Verifier port (``VERIFIER_PORT``, default ``PORT + 1``), reachable
-only by the trusted verifier (via network topology in containers, via
-filesystem-hidden token locally):
+Verifier port (``VERIFIER_PORT``, default ``PORT + 1``), meant for the
+verifier. In containers the agent can reach it too, so nothing it serves
+in the clear is secret (see the sealed final grade below); locally the
+token is hidden by the filesystem:
 
 - ``GET /final``: ``{"reward", "reason", "best_n", "submissions"}``,
   the final judgment (final.py on the best submission if present, else the
@@ -52,8 +53,8 @@ readable by the judge's own user only: it also holds every submitted
 payload, and a ``score.py`` that runs submitted code as another user must
 not be handing it the earlier submissions. The local executor
 reads it from there; the container verifier fetches it via ``GET /token``
-on the verifier port (which the agent should not be able to reach; see
-``allowed_hosts`` and the deployment docs).
+on the verifier port. The agent can reach that port as well (the network
+allows a host, not a port), which is why the final grade is sealed.
 
 The final result is signed. The verifier that fetches it runs in the
 agent's container, where a process the agent left behind can rewrite
@@ -65,6 +66,14 @@ result. The host recomputes it, so a result that was edited, invented, or
 copied from an earlier episode is refused instead of recorded. The result
 also names its judge (``judge``: the SHA-256 of ``score.py``), so one
 task's signed result cannot stand in for another's.
+
+With a key the final grade is also sealed. The agent can reach the
+verifier port (the network allows a host, not a port), so whatever
+``/final`` says in the clear, the agent can read. The reply therefore
+carries the best *session* score, which ``/status`` already shows, as its
+``reward``, and the real final grade (``final.py`` on the best submission)
+encrypted under the key in ``sealed``. An agent that finalizes early ends
+its own session and learns nothing it did not know.
 
 Environment: ``JUDGE_SIGNING_KEY`` (optional, see above), ``PORT`` (default 8082), ``VERIFIER_PORT`` (default
 ``PORT + 1``), ``JUDGE_DIR`` (where score.py etc. live; defaults to this
@@ -91,6 +100,28 @@ DEFAULT_MAX_SUBMISSION_BYTES = 64 * 1024 * 1024
 # Taken out of the environment at once: score.py may start processes, and
 # they have no business inheriting it.
 SIGNING_KEY = os.environ.pop("JUDGE_SIGNING_KEY", "")
+
+
+SEAL_BLOCK = 1024
+
+
+def seal(secret: dict, key: str, nonce: bytes) -> str:
+    """Encrypt *secret* under *key*, as hex: the JSON text XORed with a
+    keystream of HMAC-SHA256 blocks over the nonce and a counter. The
+    signature over the whole result is what authenticates it."""
+    text = json.dumps(secret, sort_keys=True, separators=(",", ":")).encode()
+    # Padded with spaces to a whole number of blocks, so the length of what
+    # is sealed says nothing about the grade inside (a 0.0 is shorter than a
+    # 17-digit float). JSON ignores the trailing spaces when it is opened.
+    text = text.ljust(-(-len(text) // SEAL_BLOCK) * SEAL_BLOCK)
+    stream_key = hmac.new(key.encode(), b"seal", hashlib.sha256).digest()
+    stream = b""
+    counter = 0
+    while len(stream) < len(text):
+        block = nonce + counter.to_bytes(8, "big")
+        stream += hmac.new(stream_key, block, hashlib.sha256).digest()
+        counter += 1
+    return bytes(a ^ b for a, b in zip(text, stream, strict=False)).hex()
 
 
 # Which judge this is: the digest of its scoring rule. The host computes the
@@ -216,6 +247,15 @@ class Judge:
             result["issued_at"] = time.time()
             result["judge"] = JUDGE_ID
             if SIGNING_KEY:
+                # The final grade leaves here sealed. In the clear goes only
+                # what the agent can already see: its best session score.
+                nonce = secrets.token_bytes(16)
+                final = {"reward": result["reward"], "reason": result["reason"]}
+                result["sealed"] = seal(final, SIGNING_KEY, nonce)
+                result["nonce"] = nonce.hex()
+                best = max((e["score"] for e in self.log), default=0.0)
+                result["reward"] = best
+                result["reason"] = "best session score; the final grade is sealed"
                 result["signature"] = sign(result, SIGNING_KEY)
             with self.lock:
                 self.finalized = result
