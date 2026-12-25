@@ -3,7 +3,7 @@
 import pytest
 
 from reef_eval import Lab
-from reef_eval.types import EpisodeResult, TracePoint
+from reef_eval.types import EpisodeResult, Row, TracePoint
 
 
 class Flaky:
@@ -16,11 +16,7 @@ class Flaky:
     async def execute(self, spec):
         self.calls.append(spec.task)
         if self.calls.count(spec.task) == 1:
-            return EpisodeResult(
-                rewards={},
-                error="image failed to build",
-                error_type="SandboxBuildFailedError",
-            )
+            return EpisodeResult(rewards={}, error="image failed to build")
         return EpisodeResult(
             rewards={"reward": 1.0}, trace=(TracePoint(t=0.0, score=1.0),)
         )
@@ -34,7 +30,6 @@ async def test_a_recorded_failure_is_skipped_by_default(tmp_path):
 
     assert executor.calls == ["t/a"]
     assert again.tags["error"] == first.tags["error"] == "image failed to build"
-    assert again.tags["error_type"] == "SandboxBuildFailedError"
 
 
 async def test_retry_errors_runs_the_unscored_failure_again(tmp_path):
@@ -62,11 +57,7 @@ async def test_an_episode_with_a_reward_is_never_retried(tmp_path):
     class TimedOut:
         async def execute(self, spec):
             calls.append(spec.task)
-            return EpisodeResult(
-                rewards={"reward": 0.4},
-                error="agent timed out",
-                error_type="AgentTimeoutError",
-            )
+            return EpisodeResult(rewards={"reward": 0.4}, error="agent timed out")
 
     lab = Lab(tmp_path / "lab", executor=TimedOut(), retry_errors=True)
     await lab.run("t/a", {"name": "nop"})
@@ -126,22 +117,23 @@ def test_the_cli_flag_reaches_the_lab(tmp_path, monkeypatch):
 
 
 async def test_a_failure_with_a_type_and_no_message_is_still_a_failure(tmp_path):
-    class Silent:
-        def __init__(self):
-            self.calls = 0
-
-        async def execute(self, spec):
-            self.calls += 1
-            if self.calls == 1:
-                return EpisodeResult(rewards={}, error="", error_type="TimeoutError")
-            return EpisodeResult(rewards={"reward": 1.0})
-
-    executor = Silent()
-    first = await Lab(tmp_path / "lab", executor=executor).run("t/a", {"name": "nop"})
-    assert first.tags["error_type"] == "TimeoutError"
-
-    lab = Lab(tmp_path / "lab", executor=executor, retry_errors=True)
-    row = await lab.run("t/a", {"name": "nop"})
-
-    assert executor.calls == 2
+    row = await _run_after(tmp_path, {"error_type": "TimeoutError"})
     assert row.rewards == {"reward": 1.0}
+
+
+async def test_an_agent_cannot_earn_a_retry_by_spoiling_its_result(tmp_path):
+    """Once the agent has started, it may be why there is no score: a deleted
+    reward file, a rewritten reply, a container it killed. Running that again
+    would give a bad run another chance, and drop the row that shows it."""
+    tags = {"error": "no reward file", "agent_started": True}
+    row = await _run_after(tmp_path, tags)
+    assert row.rewards == {}
+    assert row.tags == tags
+
+
+async def _run_after(tmp_path, tags) -> Row:
+    """The episode, asked for again with *tags* stored from its first run."""
+    lab = Lab(tmp_path / "lab", executor=Flaky(), retry_errors=True)
+    lab.store.put(Row(key="ep", kind="episode", task="t/a", tags=tags, rewards={}))
+    lab.executor.calls.append("t/a")  # that was the first attempt
+    return await lab.run("t/a", {"name": "nop"}, key="ep")

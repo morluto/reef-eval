@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from reef_eval import Lab, LocalExecutor
-from reef_eval.executors.local import _free_ports, _start_judge
+from reef_eval.executors import _free_ports, _start_judge
 from reef_eval.types import EpisodeSpec
 
 TEMPLATE = str(Path(__file__).parent.parent / "tasks" / "_template")
@@ -280,11 +280,10 @@ def test_cancelling_while_the_judge_starts(tmp_path, monkeypatch):
         judges.append(_start_judge(*args)[0])
         return judges[0], "http://127.0.0.1:9", "http://127.0.0.1:9"
 
-    monkeypatch.setattr("reef_eval.executors.local._start_judge", slow_start)
+    monkeypatch.setattr("reef_eval.executors._start_judge", slow_start)
     ran = []
     monkeypatch.setattr(
-        "reef_eval.executors.local._run_command",
-        lambda *args: ran.append(args) or (0, ""),
+        "reef_eval.executors._run_command", lambda *args: ran.append(args) or (0, "")
     )
     spec = EpisodeSpec(TEMPLATE, {"command": "sleep 30"})
 

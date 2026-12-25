@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from reef_eval.targets import find_tasks_root as _find_tasks_root
-from reef_eval.targets import short_name as _short_name
 from reef_eval.targets import tasks_under as _tasks_under
 
 if TYPE_CHECKING:
@@ -113,7 +112,7 @@ def _stream_name(name: str | None, targets: list[str]) -> str:
     name but different tasks or setups still keep separate state.
     """
     if name is None:
-        first = _short_name(targets[0])
+        first = targets[0].rstrip("/").split("/")[-1]
         extra = len(targets) - 1
         return f"{first}+{extra}more" if extra else first
     if not name.strip():
@@ -158,7 +157,7 @@ def _report_rows(rows: list[Row], lab: str, position: bool = False) -> int:
         ok = row.rewards.get("reward") is not None and not error
         failures += not ok
         where = f"[{row.tags.get('position'):>3}] " if position else ""
-        name = _short_name(row.task)
+        name = row.task.rstrip("/").split("/")[-1]
         print(
             f"  {'OK ' if ok else 'ERR'} {where}{name}: "
             f"{row.rewards or error}{_exit_note(row)}"
@@ -481,8 +480,9 @@ def main(argv: list[str] | None = None) -> int:
         "--retry-errors",
         action="store_true",
         help="run again any episode whose stored row has an error and no "
-        "reward (a failed build, a judge that never started); by default a "
-        "recorded failure is skipped like any other result",
+        "reward (a failed build, a judge that never started), unless the "
+        "agent had already started; by default a recorded failure is skipped like "
+        "any other result",
     )
     p_run.set_defaults(func=cmd_run)
 

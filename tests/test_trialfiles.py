@@ -26,7 +26,7 @@ def in_child(expression: str, *args: Path) -> str:
     code = (
         "import sys; from pathlib import Path; "
         "from reef_eval import signing, submissions, trialfiles; "
-        "from reef_eval.executors.harbor import _agent_exit_code; "
+        "from reef_eval.executors import _agent_exit_code; "
         "a = [Path(x) for x in sys.argv[1:]]\n"
         "try:\n"
         f"    print(repr({expression}))\n"
@@ -107,7 +107,7 @@ def test_an_endless_exit_code_does_not_hang_the_run(tmp_path):
 
 
 def test_an_absurdly_long_exit_code_is_no_exit_code(tmp_path):
-    from reef_eval.executors.harbor import _agent_exit_code
+    from reef_eval.executors import _agent_exit_code
 
     path = trial_with(tmp_path, "agent/exit-code.txt")
     path.write_text("7\n")
