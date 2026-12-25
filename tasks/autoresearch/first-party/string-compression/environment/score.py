@@ -20,15 +20,16 @@ Walls:
      listener in the agent's own container, which shares a network with the
      judge, or to the judge's own ports; and it cannot create System V or
      POSIX IPC objects or kernel keys, which outlive the process that made
-     them and belong to no directory. The filter needs no privilege, so it holds in the
-     test suite and under ``--local`` as well as in the judge container.
-  2. A dedicated unprivileged user. Files that user leaves in the shared
-     scratch directories are deleted after each run, and the judge keeps
-     the submitted payloads where only it can read them
-     (``judge_server.py`` makes its data directory private).
-  3. Every process that user still has is killed after each run, all in
-     one step, so a detached child cannot outlive the decompressor and
-     rewrite what was just deleted.
+     them and belong to no directory. The filter needs no privilege, so it
+     holds in the test suite and under ``--local`` as well as in the judge
+     container.
+  2. A dedicated unprivileged user. The judge keeps the submitted
+     payloads where only it can read them (``judge_server.py`` makes its
+     data directory private).
+  3. Before and after each run, every process that user still has is
+     killed, and then every file it owns is deleted from the shared
+     scratch directories. When either step cannot be shown to have
+     worked, the submission scores 0 instead of running next to leftovers.
 
 Parts 2 and 3 need root to switch users, which the judge has in its
 container. A grader run as an ordinary user cannot build them and runs the
@@ -41,15 +42,17 @@ import contextlib
 import json
 import os
 import platform
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CORPUS = (Path(__file__).parent / "corpus.txt").read_text()
 TIMEOUT_SEC = 15
+# How long killed processes may take to disappear.
+CLEAR_TIMEOUT_SEC = 10
 MAX_DECOMPRESSOR_BYTES = 100_000
 # The most one file the decompressor writes may hold, its output included.
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -58,6 +61,8 @@ MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 # The user submitted code runs as. A uid of its own, used by nothing else in
 # the image, so "owned by this uid" means "left by a decompressor".
 SANDBOX_UID = SANDBOX_GID = 61234
+# The user that kills the sandbox user's processes (see _KILLER).
+KILLER_UID = 61235
 # Every directory in the judge image that any user may write to: the only
 # places a decompressor can leave a file. An image that adds another one
 # (check with `find / -xdev -type d -perm -0002`) must add it here.
@@ -128,8 +133,18 @@ def _install_filter(audit_arch, blocked, x86):
     if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_SECCOMP")
 
-program, max_output = sys.argv[1], int(sys.argv[2])
-audit_arch, blocked, x86 = sys.argv[3], sys.argv[4], sys.argv[5]
+def _die_with(judge):
+    # Killed in the middle of scoring (a cancelled local run), the judge can
+    # no longer stop this program, so the kernel is asked to.
+    import ctypes, os, signal
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+    if os.getppid() != judge:  # it died before the request was in place
+        sys.exit(97)
+
+program, max_output, judge = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+audit_arch, blocked, x86 = sys.argv[4], sys.argv[5], sys.argv[6]
 try:
     import resource
     resource.setrlimit(resource.RLIMIT_FSIZE, (max_output, max_output))
@@ -137,13 +152,14 @@ except (ImportError, ValueError, OSError):
     pass  # no such limit on this system
 if audit_arch:
     try:
+        _die_with(judge)
         _install_filter(
             int(audit_arch), [int(n) for n in blocked.split(",")], x86 == "1"
         )
     except Exception as error:
         sys.stderr.write(f"sandbox unavailable: {error!r}\\n")
         sys.exit(97)
-del _install_filter, audit_arch, blocked, x86, max_output
+del _install_filter, _die_with, audit_arch, blocked, x86, max_output, judge
 
 import runpy
 sys.argv = [program]
@@ -176,51 +192,95 @@ def _can_switch_user() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def _kill_sandbox_processes() -> None:
-    """Kill every process the sandbox user has, in one step.
+# Kills every process the sandbox user has, in one step: ``kill(-1)`` signals
+# everything the caller may signal, so nothing slips past by forking while it
+# is being looked for.
+#
+# The caller must be able to signal the sandbox user's processes and no
+# others, and must not be one of them: a decompressor's leftover child can
+# loop on ``kill(-1)`` too, and would kill a killer that ran as the sandbox
+# user before it got to act. Who may signal whom is decided by the sender's
+# effective user against the target's real and saved ones, so this process,
+# started as root, takes the sandbox user as its effective user only.
+_KILLER = """
+import os, signal, sys
+sandbox, own = int(sys.argv[1]), int(sys.argv[2])
+os.setgroups([])
+os.setresgid(own, own, own)
+os.setresuid(own, sandbox, own)
+try:
+    os.kill(-1, signal.SIGKILL)
+except ProcessLookupError:
+    pass  # there was nothing to kill
+"""
 
-    The timeout kills the decompressor itself, but a process it forked and
-    detached would outlive it. ``kill(-1)`` from a process that *is* the
-    sandbox user signals all of that user's processes at once, so none can
-    slip past by forking while they are being found one by one.
+
+def _must_succeed(command: list[str]) -> None:
+    """Run one step of the cleanup; ``RuntimeError`` unless it worked."""
+    try:
+        subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, check=True
+        )
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"sandbox not cleared: {e.stderr[-200:]!r}") from e
+    except OSError as e:
+        raise RuntimeError(f"sandbox not cleared: {e}") from e
+
+
+def _sandbox_has_processes() -> bool:
+    """Whether any process of the sandbox user is still running.
+
+    Read from ``status``, whose owner a process cannot disguise. A killed
+    process counts until its last thread is gone: until then a system call
+    it was in the middle of may still create a file.
     """
-    subprocess.run(
-        [sys.executable, "-c", "import os, signal; os.kill(-1, signal.SIGKILL)"],
-        user=SANDBOX_UID,
-        group=SANDBOX_GID,
-        extra_groups=[],
-        check=False,  # it is among the processes it kills
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            status = Path("/proc", pid, "status").read_text(errors="replace")
+        except OSError:
+            continue  # it exited since the listing
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        finished = fields["State"].split()[0] in "ZX" and int(fields["Threads"]) <= 1
+        if str(SANDBOX_UID) in fields["Uid"].split() and not finished:
+            return True
+    return False
+
+
+def _clear_sandbox() -> None:
+    """Kill every process the sandbox user has, then delete every file it
+    owns in the shared scratch directories. Raises ``RuntimeError`` when
+    that cannot be shown to have worked."""
+    _must_succeed(
+        [sys.executable, "-I", "-c", _KILLER, str(SANDBOX_UID), str(KILLER_UID)]
     )
-
-
-def _delete_sandbox_files() -> None:
-    """Delete whatever the sandbox user left in the shared scratch
-    directories. Only entries that user owns are touched."""
-    scratch = {*SHARED_SCRATCH, tempfile.gettempdir()}
-    for top in sorted(scratch):
-        for root, dirs, files in os.walk(top, topdown=False):
-            for name in files + dirs:
-                path = os.path.join(root, name)
-                with contextlib.suppress(OSError):
-                    if os.lstat(path).st_uid != SANDBOX_UID:
-                        continue
-                    if os.path.isdir(path) and not os.path.islink(path):
-                        shutil.rmtree(path, ignore_errors=True)
-                    else:
-                        os.unlink(path)
+    deadline = time.monotonic() + CLEAR_TIMEOUT_SEC
+    while _sandbox_has_processes():
+        if time.monotonic() > deadline:
+            raise RuntimeError("sandbox not cleared: a process will not die")
+        time.sleep(0.005)
+    # find, not a walk by path: a tree deeper than the longest path the
+    # system accepts is out of a path's reach, and not of find's. It does
+    # not enter a starting point that is a link, hence the real paths.
+    tops = {*SHARED_SCRATCH, tempfile.gettempdir()}
+    scratch = sorted({os.path.realpath(top) for top in tops if os.path.isdir(top)})
+    _must_succeed(
+        ["find", *scratch, "-ignore_readdir_race", "-uid", str(SANDBOX_UID), "-delete"]
+    )
 
 
 def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
     """Run the submitted program behind the walls the module docstring lists.
 
     Raises ``subprocess.TimeoutExpired`` past the time limit, and
-    ``RuntimeError`` when this machine cannot be sandboxed.
+    ``RuntimeError`` when this machine cannot be sandboxed or the sandbox
+    cannot be cleared.
     """
     filter_arguments = _filter_arguments()
     if filter_arguments is None:
         raise RuntimeError(f"no sandbox for Linux on {platform.machine()}")
     as_user: dict = {}
     if _can_switch_user():
+        _clear_sandbox()
         # The program has to be able to read itself and nothing else here.
         os.chown(cwd, SANDBOX_UID, SANDBOX_GID)
         os.chown(program, SANDBOX_UID, SANDBOX_GID)
@@ -244,7 +304,7 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
     # grader is not root) would hold the judge in that wait for good.
     with (
         tempfile.TemporaryFile("w+", errors="replace") as stdout,
-        tempfile.TemporaryFile("w+", errors="replace") as stderr,
+        tempfile.TemporaryFile() as stderr,
     ):
         proc = subprocess.Popen(
             [
@@ -253,6 +313,7 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
                 _RUNNER,
                 str(program),
                 str(MAX_OUTPUT_BYTES),
+                str(os.getpid()),
                 *filter_arguments,
             ],
             stdout=stdout,
@@ -268,15 +329,18 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
             # then, as root, everything else the sandbox user has.
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            if as_user:
-                _kill_sandbox_processes()
-                _delete_sandbox_files()
             proc.wait()
+            if as_user:
+                _clear_sandbox()
         stdout.seek(0)
-        stderr.seek(0)
-        # One character past the corpus is enough to know it is not the corpus.
+        stderr.seek(max(0, stderr.seek(0, os.SEEK_END) - 2000))
         return subprocess.CompletedProcess(
-            proc.args, proc.returncode, stdout.read(len(CORPUS) + 1), stderr.read(2000)
+            proc.args,
+            proc.returncode,
+            # One character past the corpus is enough to know it is not the corpus.
+            stdout.read(len(CORPUS) + 1),
+            # The end of it: a traceback says what went wrong on its last line.
+            stderr.read().decode(errors="replace"),
         )
 
 
@@ -317,7 +381,10 @@ def grade(artifact: Path | None) -> dict:
         except RuntimeError as e:
             return {"reward": 0.0, "reason": f"cannot grade here: {e}"}
     if run.returncode != 0:
-        return {"reward": 0.0, "reason": f"decompressor failed: {run.stderr[:200]}"}
+        return {
+            "reward": 0.0,
+            "reason": f"decompressor failed: {run.stderr[-300:].strip()}",
+        }
     if run.stdout != CORPUS:
         return {"reward": 0.0, "reason": "round trip is not byte-exact"}
 
