@@ -20,15 +20,32 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
-
-import pandas as pd
+from typing import TYPE_CHECKING, Any
 
 from reef_eval.budget import Budget
 from reef_eval.executors import Executor, HarborExecutor
 from reef_eval.types import EpisodeSpec, Row, Tags
 
+if TYPE_CHECKING:
+    import pandas as pd
+
 logger = logging.getLogger("reef-eval")
+
+# Failures that come after the agent has run, by ``error_type``. The agent may
+# be why nothing was scored, so running these again would hand one that spoils
+# its own result another attempt. Harbor's retry leaves the same ones alone;
+# the last is reef-eval's own, for a result it could not verify.
+_AGENT_ALREADY_RAN = frozenset(
+    {
+        "AgentTimeoutError",
+        "AgentSafetyRefusalError",
+        "VerifierTimeoutError",
+        "RewardFileNotFoundError",
+        "RewardFileEmptyError",
+        "VerifierOutputParseError",
+        "UntrustedResultError",
+    }
+)
 
 
 class Lab:
@@ -38,7 +55,18 @@ class Lab:
         *,
         executor: Executor | None = None,
         concurrency: int = 4,
+        retry_errors: bool = False,
     ):
+        """``retry_errors`` runs an episode again when its stored row holds
+        an error and no reward: something broke before anything was
+        measured (an image that failed to build, a judge that never came
+        up). By default such a row is a result like any other and is
+        skipped. An episode that has a reward is never run again, error or
+        not: being stopped at the deadline records an error too, and that
+        is a normal ending. Neither is one whose ``error_type`` says the
+        agent had already run (a missing reward file, a verifier that timed
+        out); :meth:`reef_eval.store.Store.delete_episode` still allows it.
+        """
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -46,6 +74,7 @@ class Lab:
 
         self.store = Store(self.root / "results.sqlite")
         self.executor: Executor = executor or HarborExecutor(self.root / "trials")
+        self.retry_errors = retry_errors
         self._semaphore = asyncio.Semaphore(concurrency)
         # The episodes running now, by key: a concurrent identical call
         # awaits the first one's result instead of running it twice.
@@ -102,7 +131,8 @@ class Lab:
         key = key or self._default_key(spec, tags)
 
         existing = self.store.get(key)
-        if existing is not None:
+        retrying = existing is not None and self._should_retry(existing)
+        if existing is not None and not retrying:
             logger.info("skip %s (already recorded)", key)
             return existing
 
@@ -127,27 +157,30 @@ class Lab:
 
         try:
             async with self._semaphore:
-                # A retried episode may have left trace rows behind; clear them so
-                # the trace is never double-recorded.
-                self.store.delete_prefix(f"{key}#")
-                logger.info("run %s", key)
+                if retrying:
+                    logger.info("retry %s (stored an error and no reward)", key)
+                    # Gone before the new attempt starts: if that attempt
+                    # dies with the process, the episode is simply not
+                    # recorded, as for any crash.
+                    self.store.delete_episode(key)
+                else:
+                    logger.info("run %s", key)
                 result = await self.executor.execute(spec)
 
-            for i, point in enumerate(result.trace):
-                self.store.put(
-                    Row(
-                        key=f"{key}#t{i}",
-                        kind="trace",
-                        task=task,
-                        # The log's own fields go first: the episode's tags
-                        # and t identify the row and must not be shadowed by
-                        # whatever a task recorded alongside a submission.
-                        tags={**point.data, **tags, "t": point.t},
-                        rewards={"score": point.score},
-                        uri=result.uri,
-                    )
+            trace_rows = [
+                Row(
+                    key=f"{key}#t{i}",
+                    kind="trace",
+                    task=task,
+                    # The log's own fields go first: the episode's tags
+                    # and t identify the row and must not be shadowed by
+                    # whatever a task recorded alongside a submission.
+                    tags={**point.data, **tags, "t": point.t},
+                    rewards={"score": point.score},
+                    uri=result.uri,
                 )
-
+                for i, point in enumerate(result.trace)
+            ]
             used = {f"used_{k}": v for k, v in result.usage.items()}
             row = Row(
                 key=key,
@@ -167,7 +200,11 @@ class Lab:
                 rewards=dict(result.rewards),
                 uri=result.uri,
             )
-            self.store.put(row)
+            # One transaction for the whole episode: the trace and the episode
+            # row land together or not at all. Trace rows a crashed run left
+            # behind (stores written before this was atomic) are cleared in
+            # the same step, so the trace is never double-recorded.
+            self.store.put_many([*trace_rows, row], clear_traces_of=key)
             logger.info("done %s: %s", key, row.rewards or result.error or "no reward")
             in_flight.set_result(row)
             return row
@@ -231,6 +268,19 @@ class Lab:
         return self.store.df(kind)
 
     # -------------------------------------------------------------- helpers
+
+    def _should_retry(self, row: Row) -> bool:
+        """Whether a stored row is a failure this Lab was asked to run again:
+        it recorded an error, nothing was scored, and the agent is not known
+        to have run.
+
+        Either tag marks an error. A failure can carry a type and an empty
+        message, and it is no less a failure for that.
+        """
+        if not self.retry_errors or row.rewards:
+            return False
+        kind = row.tags.get("error_type")
+        return ("error" in row.tags or bool(kind)) and kind not in _AGENT_ALREADY_RAN
 
     def _warn_if_no_judge(self, task: str, budget: Budget) -> None:
         """Warn when a submission cap is set on a task that has no judge.
